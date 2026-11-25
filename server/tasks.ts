@@ -1,14 +1,6 @@
 import { Router } from "express";
-import { z } from "zod";
+import { createTask, deleteTask, updateTask } from "./task-service.ts";
 import type { TaskStore } from "./task-store.ts";
-
-const createTaskSchema = z.strictObject({ title: z.string().trim().min(1).max(200) });
-const updateTaskSchema = createTaskSchema
-  .partial()
-  .extend({ done: z.boolean().optional() })
-  .refine((changes) => Object.keys(changes).length > 0);
-
-const taskNotFound = { error: "找不到这条任务。" };
 
 export function taskRouter(tasks: TaskStore) {
   const router = Router();
@@ -18,26 +10,24 @@ export function taskRouter(tasks: TaskStore) {
   });
 
   router.post("/", (req, res) => {
-    const input = createTaskSchema.safeParse(req.body);
-    if (!input.success) {
-      return res.status(400).json({ error: "请提供 1 至 200 个字符的任务标题。" });
-    }
-    res.status(201).json(tasks.create(input.data.title));
+    const result = createTask(tasks, req.body);
+    if (!result.ok) return res.status(result.status).json({ error: result.error });
+    res.status(201).json(result.value);
   });
 
+  // ?cascade=true：完成父任务时一并完成子任务；?cascade=false：只完成父任务本身。
   router.patch("/:id", (req, res) => {
-    const input = updateTaskSchema.safeParse(req.body);
-    if (!input.success) {
-      return res.status(400).json({ error: "请提供有效的 title 或 done 字段。" });
-    }
-
-    const updated = tasks.update(req.params.id, input.data);
-    if (!updated) return res.status(404).json(taskNotFound);
-    res.json(updated);
+    const flag = req.query.cascade;
+    const cascade = flag === "true" ? true : flag === "false" ? false : undefined;
+    const result = updateTask(tasks, req.params.id, req.body, { cascade });
+    if (!result.ok) return res.status(result.status).json({ error: result.error });
+    res.json(result.value.task);
   });
 
+  // 删除任务时一并删除其子任务。
   router.delete("/:id", (req, res) => {
-    if (!tasks.remove(req.params.id)) return res.status(404).json(taskNotFound);
+    const result = deleteTask(tasks, req.params.id);
+    if (!result.ok) return res.status(result.status).json({ error: result.error });
     res.sendStatus(204);
   });
 
