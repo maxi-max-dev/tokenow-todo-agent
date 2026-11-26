@@ -188,6 +188,9 @@ const mutatingTools = new Set(["add_tasks", "update_task", "delete_tasks"]);
 const asksToExecuteTask = (text: string) =>
   /(执行|照着做|照做|照办)/.test(text) &&
   /(那条|这条|刚记的|刚才记的|里的事|里面的事|里写的)/.test(text);
+// 改标题必须是用户明确要求的，否则模型可能把新说的事套到已有任务上，覆盖原来的内容。
+const asksToRename = (text: string) =>
+  /改名|改成|改为|改叫|叫做|换成|重命名|标题|名字|写成|修改/.test(text);
 // 只完成父任务、留着子任务，必须是用户自己说的。
 const keepsSubtasksOpen = (text: string) => /子任务|别动|先不|只(把|标|完成)|先留着/.test(text);
 
@@ -259,6 +262,21 @@ export function runTool(
       const { id, complete_subtasks, ...changes } = args;
       if (typeof id !== "string") return { result: { error: "缺少 id。" }, effects: [] };
       const before = store.list().find((task) => task.id === id);
+      if (
+        typeof changes.title === "string" &&
+        before &&
+        changes.title.trim() !== before.title &&
+        !asksToRename(userText) &&
+        !askedForConfirmation
+      ) {
+        return {
+          result: {
+            error: `用户没有要求改名，不能把「${before.title}」改成「${changes.title}」。`,
+            hint: "用户说的如果是另一件事，应该新增一条；不确定就先问。",
+          },
+          effects: [],
+        };
+      }
       let cascade = typeof complete_subtasks === "boolean" ? complete_subtasks : undefined;
       if (cascade === false && !askedForConfirmation && !keepsSubtasksOpen(userText)) {
         cascade = undefined; // 用户没说要留着子任务：照常拒绝，让模型先问

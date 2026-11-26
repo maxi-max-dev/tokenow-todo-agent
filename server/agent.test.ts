@@ -446,3 +446,14 @@ test("只完成父任务、留着子任务，必须是用户自己说的", async
     [true, false],
   );
 });
+
+test("用户没说改名时，不能把已有任务改成别的标题", async (t) => {
+  const tasks = await tempStore(t);
+  const quiz = tasks.create("刷题");
+  const args = JSON.stringify({ id: quiz.id, title: "学民法" });
+  const refused = runTool(tasks, "update_task", args, today, { userText: "还没学完民法" });
+  assert.match(JSON.stringify(refused.result), /没有要求改名/);
+  assert.equal(tasks.list()[0].title, "刷题");
+  runTool(tasks, "update_task", args, today, { userText: "把刷题改成学民法" });
+  assert.equal(tasks.list()[0].title, "学民法");
+});
