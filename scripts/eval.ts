@@ -75,8 +75,8 @@ const scenarios: Scenario[] = [
   {
     name: "歧义",
     seed: [
-      ["买牛奶", {}],
       ["给妈妈买牛奶", {}],
+      ["给爸爸买牛奶", {}],
     ],
     turns: [
       [
@@ -84,13 +84,29 @@ const scenarios: Scenario[] = [
         (t) =>
           expect(
             t.every((task) => !task.done),
-            "两条都可能，应先追问，不改动",
+            "两条同样可能，应先追问，不改动",
           ),
       ],
       [
         "给妈妈的那个",
         (t) =>
-          expect(find(t, "妈妈")?.done === true && t[0].done === false, "应只完成给妈妈买牛奶"),
+          expect(
+            find(t, "妈妈")?.done === true && find(t, "爸爸")?.done === false,
+            "应只完成给妈妈买牛奶",
+          ),
+      ],
+    ],
+  },
+  {
+    name: "有更贴切的一条",
+    seed: [
+      ["买牛奶", {}],
+      ["给妈妈买牛奶", {}],
+    ],
+    turns: [
+      [
+        "牛奶买好了",
+        (t) => expect(t.filter((task) => task.done).length <= 1, "最多完成一条，不能两条一起标掉"),
       ],
     ],
   },

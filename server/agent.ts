@@ -80,6 +80,7 @@ ${snapshot(tasks, today)}
 
 ## 匹配不确定时
 - 能唯一对上一条任务：直接执行，不用确认。
+- 有一条明显比其他更贴切（如说「牛奶买好了」，清单里有「买牛奶」和「给妈妈买牛奶」）：执行最贴切的那条，并顺带提一句另一条还在。
 - 可能对上多条（比如有「买牛奶」和「买牛奶给妈妈」）：列出候选，问用户是哪一条，这一轮不要动清单。
 - 一条都对不上：告诉用户清单里没有这件事，问要不要新增；不要擅自新增或改动别的任务。
 - 已经是完成状态的任务又被说「做好了」：告诉用户它本来就完成了。
@@ -137,7 +138,7 @@ export function createAgent({
 
         const calls = (message.tool_calls ?? []).filter((call) => call.type === "function");
         if (calls.length === 0) {
-          return message.content?.trim() || fallback(effects);
+          return stripReasoning(message.content ?? "") || fallback(effects);
         }
 
         // 原样回传 assistant 消息（含部分模型的 reasoning_content），否则下一次请求会被拒绝。
@@ -162,6 +163,14 @@ export function createAgent({
       return `抱歉，模型服务暂时出错了，${done}请稍后再试。`;
     }
   };
+}
+
+/** 部分推理模型会把思考过程用 <think> 标签写进正文，不能展示给用户。 */
+export function stripReasoning(content: string): string {
+  return content
+    .replace(/<think>[\s\S]*?<\/think>/g, "")
+    .replace(/^[\s\S]*<\/think>/, "")
+    .trim();
 }
 
 function fallback(effects: ToolEffect[]): string {

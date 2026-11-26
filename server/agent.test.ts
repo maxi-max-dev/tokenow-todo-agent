@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { createAgent, type ModelClient } from "./agent.ts";
+import { createAgent, stripReasoning, type ModelClient } from "./agent.ts";
 import { filterTasks, runTool } from "./agent-tools.ts";
 import { formatTaskList } from "./task-format.ts";
 import { createTask, updateTask } from "./task-service.ts";
@@ -279,4 +279,10 @@ test("清单排版：待办在前按日期和优先级排序，子任务缩进�
       "☑ 买牛奶",
     ].join("\n"),
   );
+});
+
+test("去掉推理模型写进正文的思考过程", () => {
+  assert.equal(stripReasoning("<think>先想想\n再想想</think>\n\n已记下：买牛奶"), "已记下：买牛奶");
+  assert.equal(stripReasoning("没闭合的开头</think>好的"), "好的");
+  assert.equal(stripReasoning("普通回复"), "普通回复");
 });
