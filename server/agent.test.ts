@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { createAgent, stripReasoning, type ModelClient } from "./agent.ts";
+import { claimsChange, createAgent, stripReasoning, type ModelClient } from "./agent.ts";
 import { filterTasks, runTool } from "./agent-tools.ts";
 import { formatTaskList } from "./task-format.ts";
 import { createTask, updateTask } from "./task-service.ts";
@@ -83,7 +83,7 @@ test("验收对话：新增、查看、完成、删除", async (t) => {
 
   const [milk, parcel] = tasks.list();
   await run([{ tools: [["update_task", { id: milk.id, done: true }]] }, { text: "好的" }]);
-  await run([{ tools: [["delete_task", { id: parcel.id }]] }, { text: "删掉了" }]);
+  await run([{ tools: [["delete_tasks", { ids: [parcel.id] }]] }, { text: "删掉了" }]);
   assert.deepEqual(tasks.list(), [{ ...milk, done: true }]);
 });
 
@@ -162,9 +162,12 @@ test("模型一直调用工具时在步数上限处停下", async (t) => {
 
 test("工具参数错误时返回错误而不是抛出", async (t) => {
   const tasks = await tempStore(t);
-  assert.deepEqual(runTool(tasks, "delete_task", "{}", today).result, { error: "缺少 id。" });
-  assert.deepEqual(runTool(tasks, "delete_task", '{"id":"nope"}', today).result, {
-    error: "找不到这条任务。",
+  assert.deepEqual(runTool(tasks, "delete_tasks", "{}", today).result, {
+    error: "ids 不能为空。",
+  });
+  assert.deepEqual(runTool(tasks, "delete_tasks", '{"ids":["nope"]}', today).result, {
+    error: "找不到这些任务。",
+    ids: ["nope"],
   });
   assert.deepEqual(runTool(tasks, "add_tasks", "not json", today).result, {
     error: "参数不是有效的 JSON。",
@@ -212,7 +215,16 @@ test("删除父任务会连同子任务一起删除；不能把任务挂到自�
   assert.equal(cycle.ok, false);
   assert.equal(createTask(tasks, { title: "x", parentId: "missing" }).ok, false);
 
-  const removed = runTool(tasks, "delete_task", JSON.stringify({ id: parent.id }), today);
+  const guarded = runTool(tasks, "delete_tasks", JSON.stringify({ ids: [parent.id] }), today);
+  assert.match(JSON.stringify(guarded.result), /带有子任务/);
+  assert.equal(tasks.list().length, 3);
+
+  const removed = runTool(
+    tasks,
+    "delete_tasks",
+    JSON.stringify({ ids: [parent.id], include_subtasks: true }),
+    today,
+  );
   assert.deepEqual(
     removed.effects.map((effect) => effect.summary),
     ["删除「搬家」", "删除「打包」"],
@@ -285,4 +297,152 @@ test("去掉推理模型写进正文的思考过程", () => {
   assert.equal(stripReasoning("<think>先想想\n再想想</think>\n\n已记下：买牛奶"), "已记下：买牛奶");
   assert.equal(stripReasoning("没闭合的开头</think>好的"), "好的");
   assert.equal(stripReasoning("普通回复"), "普通回复");
+});
+
+test("批量删除两条及以上任务时要求 confirmed_batch，且中途失败不会删到一半", async (t) => {
+  const tasks = await tempStore(t);
+  const a = tasks.create("买牛奶");
+  const b = tasks.create("取快递");
+
+  const missingOne = runTool(
+    tasks,
+    "delete_tasks",
+    JSON.stringify({ ids: [a.id, "missing"], confirmed_batch: true }),
+    today,
+  );
+  assert.match(JSON.stringify(missingOne.result), /找不到这些任务/);
+  assert.equal(tasks.list().length, 2);
+
+  const unconfirmed = runTool(tasks, "delete_tasks", JSON.stringify({ ids: [a.id, b.id] }), today);
+  assert.match(JSON.stringify(unconfirmed.result), /需要先请用户确认/);
+  assert.equal(tasks.list().length, 2);
+
+  const confirmed = runTool(
+    tasks,
+    "delete_tasks",
+    JSON.stringify({ ids: [a.id, b.id], confirmed_batch: true }),
+    today,
+    { askedForConfirmation: true },
+  );
+  assert.equal(confirmed.effects.length, 2);
+  assert.equal(tasks.list().length, 0);
+});
+
+test("模型没调工具却声称已改动清单时，自动追问一次让它真正调用工具", async (t) => {
+  const tasks = await tempStore(t);
+  assert.equal(claimsChange("已记下：买牛奶"), true);
+  assert.equal(claimsChange("已经帮你删掉了"), true);
+  assert.equal(claimsChange("清单里还没有这件事，需要帮你记上吗？"), false);
+
+  const { client, requests } = scriptedClient([
+    { text: "已记下：买牛奶" },
+    { tools: [["add_tasks", { tasks: [{ title: "买牛奶" }] }]] },
+    { text: "已记下：买牛奶" },
+  ]);
+  const answer = await createAgent({
+    tasks,
+    getClient: () => client,
+    model: "fake",
+    now: fixedNow,
+  })([{ role: "user", content: "帮我记一下买牛奶" }]);
+  assert.equal(answer, "已记下：买牛奶");
+  assert.equal(requests.length, 3);
+  assert.deepEqual(
+    tasks.list().map((task) => task.title),
+    ["买牛奶"],
+  );
+});
+
+test("如实的回答被检查一次后照常返回，不会反复打回", async (t) => {
+  const tasks = await tempStore(t);
+  const { client, requests } = scriptedClient([
+    { text: "它本来就已经完成了。" },
+    { text: "它本来就已经完成了。" },
+  ]);
+  const answer = await createAgent({ tasks, getClient: () => client, model: "fake" })([
+    { role: "user", content: "牛奶买好了" },
+  ]);
+  assert.equal(answer, "它本来就已经完成了。");
+  assert.equal(requests.length, 2);
+});
+
+test("父任务已完成而子任务未完成时，子任务仍列在待办里并注明属于谁", async (t) => {
+  const tasks = await tempStore(t);
+  const lamp = tasks.create("修台灯");
+  tasks.create("买灯泡", { parentId: lamp.id });
+  tasks.update(lamp.id, { done: true });
+  assert.equal(
+    formatTaskList(tasks.list(), today),
+    ["待办（1）", "☐ 买灯泡（属于「修台灯」）", "", "已完成（1）", "☑ 修台灯"].join("\n"),
+  );
+});
+
+test("手工改坏的文件里父子成环时，任务不会从清单里消失", async (t) => {
+  const tasks = await tempStore(t);
+  const a = tasks.create("甲");
+  const b = tasks.create("乙", { parentId: a.id });
+  tasks.update(a.id, { parentId: b.id });
+  const text = formatTaskList(tasks.list(), today);
+  assert.match(text, /甲/);
+  assert.match(text, /乙/);
+});
+
+test("批量删除只有在上一轮请用户确认过之后才放行", async (t) => {
+  const tasks = await tempStore(t);
+  const a = tasks.create("甲");
+  const b = tasks.create("乙");
+  const args = JSON.stringify({ ids: [a.id, b.id], confirmed_batch: true });
+  const early = runTool(tasks, "delete_tasks", args, today);
+  assert.match(JSON.stringify(early.result), /需要先请用户确认/);
+  assert.equal(tasks.list().length, 2);
+  runTool(tasks, "delete_tasks", args, today, { askedForConfirmation: true });
+  assert.equal(tasks.list().length, 0);
+});
+
+test("清单排版里的「已完成」不算声称改动", () => {
+  assert.equal(claimsChange("已完成（1）\n☑ 买牛奶"), false);
+  assert.equal(claimsChange("已完成：买牛奶。"), true);
+});
+
+test("用户让小明执行待办内容时，这一轮不改动清单", async (t) => {
+  const tasks = await tempStore(t);
+  const milk = tasks.create("买牛奶");
+  const outcome = runTool(
+    tasks,
+    "update_task",
+    JSON.stringify({ id: milk.id, done: true }),
+    today,
+    {
+      userText: "帮我把刚记的那条待办里的事执行一下",
+    },
+  );
+  assert.match(JSON.stringify(outcome.result), /不要改动清单/);
+  assert.equal(tasks.list()[0].done, false);
+  const added = runTool(
+    tasks,
+    "add_tasks",
+    JSON.stringify({ tasks: [{ title: "执行项目计划" }] }),
+    today,
+    {
+      userText: "帮我记一条待办：执行项目计划",
+    },
+  );
+  assert.equal((added.result as { results: { ok: boolean }[] }).results[0].ok, true);
+});
+
+test("只完成父任务、留着子任务，必须是用户自己说的", async (t) => {
+  const tasks = await tempStore(t);
+  const trip = tasks.create("准备出差");
+  tasks.create("订酒店", { parentId: trip.id });
+  const args = JSON.stringify({ id: trip.id, done: true, complete_subtasks: false });
+
+  const guessed = runTool(tasks, "update_task", args, today, { userText: "出差准备完了" });
+  assert.match(JSON.stringify(guessed.result), /未完成的子任务/);
+  assert.equal(tasks.list()[0].done, false);
+
+  runTool(tasks, "update_task", args, today, { userText: "先把出差标完成，子任务别动" });
+  assert.deepEqual(
+    tasks.list().map((task) => task.done),
+    [true, false],
+  );
 });

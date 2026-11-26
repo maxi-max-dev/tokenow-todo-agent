@@ -74,7 +74,7 @@ export function createJsonTaskStore(filename: string): TaskStore {
   // 同一服务进程内同步完成读写；替换文件前，原清单始终完整可读。
   function save(tasks: Task[]) {
     mkdirSync(dirname(filename), { recursive: true });
-    const temporary = filename + ".tmp";
+    const temporary = `${filename}.${process.pid}.${randomUUID()}.tmp`;
     writeFileSync(temporary, JSON.stringify(tasks, null, 2) + "\n");
     renameSync(temporary, filename);
   }

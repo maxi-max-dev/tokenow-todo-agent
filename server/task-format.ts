@@ -43,35 +43,47 @@ function compareOpen(a: Task, b: Task, order: Map<string, number>) {
   return order.get(a.id)! - order.get(b.id)!;
 }
 
-function renderTree(roots: Task[], all: Task[], today: string, depth = 0): string[] {
+/**
+ * 只渲染同一状态（待办或已完成）的任务树。子任务和父任务状态不同时，
+ * 它在自己那一段里单独成行并注明属于谁，不会被藏进另一段。
+ */
+function renderSection(section: Task[], all: Task[], today: string, order: Map<string, number>) {
+  const inSection = new Set(section.map((task) => task.id));
+  const visited = new Set<string>();
   const lines: string[] = [];
-  for (const task of roots) {
-    lines.push(line(task, today, depth));
-    const children = all.filter((child) => child.parentId === task.id);
-    lines.push(...renderTree(children, all, today, depth + 1));
-  }
+
+  const walk = (task: Task, depth: number) => {
+    if (visited.has(task.id)) return; // 防止手工改坏的文件里出现父子成环
+    visited.add(task.id);
+    const parent =
+      depth === 0 && task.parentId ? all.find((p) => p.id === task.parentId) : undefined;
+    lines.push(line(task, today, depth) + (parent ? `（属于「${parent.title}」）` : ""));
+    for (const child of section.filter((c) => c.parentId === task.id)) walk(child, depth + 1);
+  };
+
+  const roots = section.filter((task) => !task.parentId || !inSection.has(task.parentId));
+  roots.sort((a, b) => (a.done ? order.get(a.id)! - order.get(b.id)! : compareOpen(a, b, order)));
+  for (const task of roots) walk(task, 0);
+  for (const task of section) walk(task, 0); // 成环的任务没有根，兜底单独列出
   return lines;
 }
 
 export function formatTaskList(tasks: Task[], today: string): string {
   if (tasks.length === 0) return "清单是空的。";
   const order = new Map(tasks.map((task, index) => [task.id, index]));
-  const ids = new Set(tasks.map((task) => task.id));
-  // 父任务不在本次列表中时（例如按条件筛选），子任务按顶层显示。
-  const isRoot = (task: Task) => !task.parentId || !ids.has(task.parentId);
-
-  const open = tasks.filter((task) => isRoot(task) && !task.done);
-  open.sort((a, b) => compareOpen(a, b, order));
-  const done = tasks.filter((task) => isRoot(task) && task.done);
+  const open = tasks.filter((task) => !task.done);
+  const done = tasks.filter((task) => task.done);
 
   const sections: string[] = [];
   if (open.length > 0) {
-    const count = tasks.filter((task) => !task.done).length;
-    sections.push([`待办（${count}）`, ...renderTree(open, tasks, today)].join("\n"));
+    sections.push(
+      [`待办（${open.length}）`, ...renderSection(open, tasks, today, order)].join("\n"),
+    );
   }
   if (done.length > 0) {
-    const count = tasks.filter((task) => task.done).length;
-    sections.push([`已完成（${count}）`, ...renderTree(done, tasks, today)].join("\n"));
+    sections.push(
+      [`已完成（${done.length}）`, ...renderSection(done, tasks, today, order)].join("\n"),
+    );
   }
   return sections.join("\n\n");
 }

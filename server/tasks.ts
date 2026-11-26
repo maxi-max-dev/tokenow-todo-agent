@@ -18,7 +18,10 @@ export function taskRouter(tasks: TaskStore) {
   // ?cascade=true：完成父任务时一并完成子任务；?cascade=false：只完成父任务本身。
   router.patch("/:id", (req, res) => {
     const flag = req.query.cascade;
-    const cascade = flag === "true" ? true : flag === "false" ? false : undefined;
+    if (flag !== undefined && flag !== "true" && flag !== "false") {
+      return res.status(400).json({ error: "cascade 只能是 true 或 false。" });
+    }
+    const cascade = flag === undefined ? undefined : flag === "true";
     const result = updateTask(tasks, req.params.id, req.body, { cascade });
     if (!result.ok) return res.status(result.status).json({ error: result.error });
     res.json(result.value.task);

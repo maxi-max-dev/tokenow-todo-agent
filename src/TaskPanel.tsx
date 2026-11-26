@@ -25,8 +25,23 @@ function byUrgency(a: Task, b: Task) {
   return (priorityRank[a.priority ?? ""] ?? 3) - (priorityRank[b.priority ?? ""] ?? 3);
 }
 
-function TaskRow({ task, all, today }: { task: Task; all: Task[]; today: string }) {
+interface RowProps {
+  task: Task;
+  all: Task[];
+  section: Task[];
+  today: string;
+  seen: Set<string>;
+}
+
+/** 只展开同一状态的子任务；父任务状态不同的子任务在自己那一段单独显示，并注明属于谁。 */
+function TaskRow({ task, all, section, today, seen }: RowProps) {
+  seen.add(task.id);
   const children = all.filter((child) => child.parentId === task.id);
+  const shown = section.filter((child) => child.parentId === task.id && !seen.has(child.id));
+  const parent =
+    task.parentId && !section.some((p) => p.id === task.parentId)
+      ? all.find((p) => p.id === task.parentId)
+      : undefined;
   const due = task.due && !task.done ? dueLabel(task.due, today) : undefined;
   const priority = task.priority && priorityLabel[task.priority];
   const effort = task.effort && effortLabel[task.effort];
@@ -34,7 +49,10 @@ function TaskRow({ task, all, today }: { task: Task; all: Task[]; today: string 
     <li>
       <div className={task.done ? "task done" : "task"}>
         <span className="check" aria-label={task.done ? "已完成" : "未完成"} />
-        <span className="title">{task.title}</span>
+        <span className="title">
+          {task.title}
+          {parent && <span className="parent"> · {parent.title}</span>}
+        </span>
         {children.length > 0 && (
           <span className="tag">
             {children.filter((child) => child.done).length}/{children.length}
@@ -44,10 +62,17 @@ function TaskRow({ task, all, today }: { task: Task; all: Task[]; today: string 
         {effort && !task.done && <span className="tag">{effort}</span>}
         {due && <span className={`tag ${due.tone}`}>{due.text}</span>}
       </div>
-      {children.length > 0 && (
+      {shown.length > 0 && (
         <ul>
-          {children.map((child) => (
-            <TaskRow key={child.id} task={child} all={all} today={today} />
+          {shown.map((child) => (
+            <TaskRow
+              key={child.id}
+              task={child}
+              all={all}
+              section={section}
+              today={today}
+              seen={seen}
+            />
           ))}
         </ul>
       )}
@@ -55,28 +80,34 @@ function TaskRow({ task, all, today }: { task: Task; all: Task[]; today: string 
   );
 }
 
+function Section({ section, all, today }: { section: Task[]; all: Task[]; today: string }) {
+  const ids = new Set(section.map((task) => task.id));
+  const roots = section.filter((task) => !task.parentId || !ids.has(task.parentId));
+  const seen = new Set<string>();
+  return (
+    <ul>
+      {roots.map((task) => (
+        <TaskRow key={task.id} task={task} all={all} section={section} today={today} seen={seen} />
+      ))}
+    </ul>
+  );
+}
+
 export function TaskPanel({ tasks }: { tasks: Task[] }) {
   const [showDone, setShowDone] = useState(false);
   const today = localToday();
-  const ids = new Set(tasks.map((task) => task.id));
-  const roots = tasks.filter((task) => !task.parentId || !ids.has(task.parentId));
-  const open = roots.filter((task) => !task.done).sort(byUrgency);
-  const done = roots.filter((task) => task.done);
-  const openCount = tasks.filter((task) => !task.done).length;
+  const open = tasks.filter((task) => !task.done).sort(byUrgency);
+  const done = tasks.filter((task) => task.done);
 
   return (
     <aside className="tasks" aria-label="任务清单">
       <h2>
-        待办 <span>{openCount}</span>
+        待办 <span>{open.length}</span>
       </h2>
       {open.length === 0 ? (
         <p className="empty">{tasks.length === 0 ? "还没有任务" : "全部完成"}</p>
       ) : (
-        <ul>
-          {open.map((task) => (
-            <TaskRow key={task.id} task={task} all={tasks} today={today} />
-          ))}
-        </ul>
+        <Section section={open} all={tasks} today={today} />
       )}
       {done.length > 0 && (
         <>
@@ -85,15 +116,9 @@ export function TaskPanel({ tasks }: { tasks: Task[] }) {
             onClick={() => setShowDone(!showDone)}
             aria-expanded={showDone}
           >
-            已完成 {tasks.length - openCount} {showDone ? "▴" : "▾"}
+            已完成 {done.length} {showDone ? "▴" : "▾"}
           </button>
-          {showDone && (
-            <ul>
-              {done.map((task) => (
-                <TaskRow key={task.id} task={task} all={tasks} today={today} />
-              ))}
-            </ul>
-          )}
+          {showDone && <Section section={done} all={tasks} today={today} />}
         </>
       )}
     </aside>

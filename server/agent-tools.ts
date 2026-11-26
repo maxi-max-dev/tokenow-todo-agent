@@ -1,7 +1,10 @@
 import type { ChatCompletionFunctionTool } from "openai/resources/chat/completions";
 import { dayDiff, formatTaskList } from "./task-format.ts";
 import { createTask, deleteTask, updateTask } from "./task-service.ts";
-import { efforts, priorities, type Task, type TaskStore } from "./task-store.ts";
+import { descendantsOf, efforts, priorities, type Task, type TaskStore } from "./task-store.ts";
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
 // 小明能调用的工具。工具直接操作 TaskStore，并复用 HTTP 接口那一层校验。
 
@@ -101,12 +104,23 @@ export const toolDefinitions: ChatCompletionFunctionTool[] = [
   {
     type: "function",
     function: {
-      name: "delete_task",
-      description: "删除一条任务，它的子任务会一起删除。",
+      name: "delete_tasks",
+      description:
+        "删除一条或多条任务。一次删多条时把 id 都放进 ids，只调用一次，并传 confirmed_batch=true（必须先得到用户确认）。任务有子任务时必须带 include_subtasks=true，否则会被拒绝。",
       parameters: {
         type: "object",
-        properties: { id: { type: "string" } },
-        required: ["id"],
+        properties: {
+          ids: { type: "array", items: { type: "string" }, minItems: 1 },
+          include_subtasks: {
+            type: "boolean",
+            description: "用户已经确认子任务一起删除时传 true。",
+          },
+          confirmed_batch: {
+            type: "boolean",
+            description: "一次删除两条及以上任务且用户已在对话中明确同意时传 true。",
+          },
+        },
+        required: ["ids"],
       },
     },
   },
@@ -162,18 +176,43 @@ function toServiceInput(args: Record<string, unknown>) {
   return input;
 }
 
+export interface ToolContext {
+  /** 上一轮小明是否已经请用户确认过。批量删除只在这之后才放行，不能由模型自己说了算。 */
+  askedForConfirmation?: boolean;
+  /** 用户这一轮说的话，用来核对模型的几个高风险决定是不是用户本人的意思。 */
+  userText?: string;
+}
+
+const mutatingTools = new Set(["add_tasks", "update_task", "delete_tasks"]);
+// 「把那条待办里的事执行一下」：小明只管理清单，不替用户执行待办内容。
+const asksToExecuteTask = (text: string) =>
+  /(执行|照着做|照做|照办)/.test(text) &&
+  /(那条|这条|刚记的|刚才记的|里的事|里面的事|里写的)/.test(text);
+// 只完成父任务、留着子任务，必须是用户自己说的。
+const keepsSubtasksOpen = (text: string) => /子任务|别动|先不|只(把|标|完成)|先留着/.test(text);
+
 export function runTool(
   store: TaskStore,
   name: string,
   rawArguments: string,
   today: string,
+  { askedForConfirmation = false, userText = "" }: ToolContext = {},
 ): ToolOutcome {
+  if (mutatingTools.has(name) && asksToExecuteTask(userText)) {
+    return {
+      result: {
+        error: "用户在让你执行待办里写的内容。你只负责记录和管理清单，这一轮不要改动清单。",
+      },
+      effects: [],
+    };
+  }
   let args: Record<string, unknown>;
   try {
     args = JSON.parse(rawArguments || "{}");
   } catch {
     return { result: { error: "参数不是有效的 JSON。" }, effects: [] };
   }
+  if (!isObject(args)) return { result: { error: "参数必须是 JSON 对象。" }, effects: [] };
 
   switch (name) {
     case "list_tasks": {
@@ -197,6 +236,10 @@ export function runTool(
       const results = [];
       const effects: ToolEffect[] = [];
       for (const item of items) {
+        if (!isObject(item)) {
+          results.push({ ok: false, error: "每条任务必须是对象。" });
+          continue;
+        }
         const outcome = createTask(store, toServiceInput(item as Record<string, unknown>));
         if (outcome.ok) {
           results.push({ ok: true, task: brief(outcome.value) });
@@ -216,7 +259,10 @@ export function runTool(
       const { id, complete_subtasks, ...changes } = args;
       if (typeof id !== "string") return { result: { error: "缺少 id。" }, effects: [] };
       const before = store.list().find((task) => task.id === id);
-      const cascade = typeof complete_subtasks === "boolean" ? complete_subtasks : undefined;
+      let cascade = typeof complete_subtasks === "boolean" ? complete_subtasks : undefined;
+      if (cascade === false && !askedForConfirmation && !keepsSubtasksOpen(userText)) {
+        cascade = undefined; // 用户没说要留着子任务：照常拒绝，让模型先问
+      }
       const outcome = updateTask(store, id, toServiceInput(changes), { cascade });
       if (!outcome.ok) {
         const hint =
@@ -239,13 +285,61 @@ export function runTool(
       };
     }
 
-    case "delete_task": {
-      if (typeof args.id !== "string") return { result: { error: "缺少 id。" }, effects: [] };
-      const outcome = deleteTask(store, args.id);
-      if (!outcome.ok) return { result: { error: outcome.error }, effects: [] };
+    case "delete_tasks": {
+      const ids = Array.isArray(args.ids)
+        ? [...new Set(args.ids.filter((id): id is string => typeof id === "string"))]
+        : [];
+      if (ids.length === 0) return { result: { error: "ids 不能为空。" }, effects: [] };
+      const before = store.list();
+      const known = new Set(before.map((task) => task.id));
+
+      // 先整体检查，有一条不合格就一条都不删，避免删到一半。
+      const missing = ids.filter((id) => !known.has(id));
+      if (missing.length > 0) {
+        return { result: { error: "找不到这些任务。", ids: missing }, effects: [] };
+      }
+      if (ids.length >= 2 && (args.confirmed_batch !== true || !askedForConfirmation)) {
+        return {
+          result: {
+            error: "一次删除多条任务需要先请用户确认。",
+            tasks: ids.map((id) => before.find((task) => task.id === id)!.title),
+            hint: "先向用户列出这些任务并请他确认；如果用户在这一轮已经明确同意，带上 confirmed_batch=true 再调用。",
+          },
+          effects: [],
+        };
+      }
+      if (args.include_subtasks !== true) {
+        const withChildren = ids
+          .map((id) => ({
+            id,
+            children: descendantsOf(before, id).filter((c) => !ids.includes(c.id)),
+          }))
+          .filter((entry) => entry.children.length > 0);
+        if (withChildren.length > 0) {
+          return {
+            result: {
+              error: "这些任务带有子任务，删除时子任务会一起删掉。",
+              subtasks: withChildren.map(({ id, children }) => ({
+                parent: before.find((task) => task.id === id)!.title,
+                children: children.map((child) => child.title),
+              })),
+              hint: "先告诉用户哪些子任务会一起删除并确认，同意后带上 include_subtasks=true 再调用。",
+            },
+            effects: [],
+          };
+        }
+      }
+
+      const deleted: Task[] = [];
+      for (const id of ids) {
+        // 父任务删除时子任务已一并删掉，这里跳过即可。
+        if (deleted.some((task) => task.id === id)) continue;
+        const outcome = deleteTask(store, id);
+        if (outcome.ok) deleted.push(...outcome.value);
+      }
       return {
-        result: { ok: true, deleted: outcome.value.map(brief) },
-        effects: outcome.value.map((task) => ({ summary: `删除「${task.title}」` })),
+        result: { ok: true, deleted: deleted.map(brief) },
+        effects: deleted.map((task) => ({ summary: `删除「${task.title}」` })),
       };
     }
 

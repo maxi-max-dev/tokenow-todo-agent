@@ -305,3 +305,7 @@ textarea {
     padding: 14px 16px;
   }
 }
+.task .parent {
+  color: #8a94a8;
+  font-size: 12px;
+}
