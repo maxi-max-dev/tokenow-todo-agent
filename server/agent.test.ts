@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import OpenAI from "openai";
 import { claimsChange, createAgent, stripReasoning, type ModelClient } from "./agent.ts";
 import { filterTasks, runTool } from "./agent-tools.ts";
 import { formatTaskList } from "./task-format.ts";
@@ -119,6 +120,47 @@ test("工具结果会回传给模型，模型可以连续调用多次", async (t
     tasks.list().map((task) => task.title),
     ["洗衣服", "拖地"],
   );
+});
+
+test("DeepSeek 的工具请求显式关闭思考模式，支持仅含正文的多轮历史", async (t) => {
+  const tasks = await tempStore(t);
+  const requests: { thinking?: unknown; messages: unknown[] }[] = [];
+  const client = new OpenAI({
+    apiKey: "test-key",
+    baseURL: "https://api.deepseek.com",
+    fetch: async (_url, request) => {
+      assert.equal(typeof request?.body, "string");
+      requests.push(JSON.parse(request!.body as string));
+      const message =
+        requests.length === 1
+          ? {
+              role: "assistant",
+              content: null,
+              tool_calls: [
+                {
+                  id: "call_list",
+                  type: "function",
+                  function: { name: "list_tasks", arguments: '{"filter":"all"}' },
+                },
+              ],
+            }
+          : { role: "assistant", content: "清单是空的。" };
+      return Response.json({ choices: [{ message }] });
+    },
+  });
+  const reply = createAgent({ tasks, getClient: () => client, model: "deepseek-flash" });
+  const first = { role: "user", content: "看看待办" } as const;
+  const answer = await reply([first]);
+  assert.equal(answer, "清单是空的。");
+  await reply([
+    first,
+    { role: "assistant", content: answer },
+    { role: "user", content: "那今天的呢？" },
+  ]);
+
+  assert.equal(requests.length, 3);
+  for (const request of requests) assert.deepEqual(request.thinking, { type: "disabled" });
+  assert.deepEqual(requests[2].messages.at(-2), { role: "assistant", content: answer });
 });
 
 test("没有配置密钥时直接提示，不抛错", async (t) => {

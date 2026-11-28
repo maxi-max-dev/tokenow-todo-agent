@@ -125,6 +125,11 @@ export function createAgent({
   timeZone = "Asia/Shanghai",
   maxSteps = 8,
 }: AgentOptions) {
+  // DeepSeek 在带工具的思考模式下要求回传历轮推理内容，聊天接口只保存回复正文。
+  const modelOptions = /^deepseek-(?:flash|v4-(?:flash|pro))$/i.test(model)
+    ? { thinking: { type: "disabled" } }
+    : {};
+
   return async function reply(messages: ChatMessage[]): Promise<string> {
     let client: ModelClient;
     try {
@@ -150,6 +155,7 @@ export function createAgent({
           messages: conversation,
           tools: toolDefinitions,
           temperature: 0,
+          ...modelOptions,
         });
         const message: ChatCompletionMessage | undefined = completion.choices[0]?.message;
         if (!message) break;
